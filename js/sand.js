@@ -20,6 +20,7 @@
 //   })
 
 import { hexPacked } from './pixel.js';
+import { createPixelRenderer } from './render.js';
 
 const FALL_SPEED = 720; // CSS px per second when tilted by 1 g
 const MAX_TILT = 3; // shakes beyond this many g don't speed things up further
@@ -33,7 +34,6 @@ const OUTLINE = '#2c2c48';
 // The 8 neighbour directions, clockwise from "right", in screen coordinates
 const DX = [1, 1, 0, -1, -1, -1, 0, 1];
 const DY = [0, 1, 1, 1, 0, -1, -1, -1];
-const ORDER_BUCKETS = 64; // gravity angles that get their own processing order
 
 // Walls that keep grains out of cells hidden by the screen's rounded corners
 export function cornerWalls({ cols, rows, grain, cornerRadius }) {
@@ -56,8 +56,7 @@ export function cornerWalls({ cols, rows, grain, cornerRadius }) {
 
 export function createSand(canvas, motion, spec) {
   const { grain } = spec;
-  const ctx = canvas.getContext('2d', { alpha: false });
-  canvas.classList.add('pixelated');
+  const renderer = createPixelRenderer(canvas);
   const bgPacked = hexPacked(BG);
   const outlinePacked = hexPacked(OUTLINE);
   const pointers = new Map();
@@ -71,9 +70,6 @@ export function createSand(canvas, motion, spec) {
   let count = 0;
   let stamp = 0;
   let tickAccumulator = 0;
-  let orders = new Map();
-  let image = null;
-  let pixels = null;
 
   const world = {
     get cols() {
@@ -115,49 +111,63 @@ export function createSand(canvas, motion, spec) {
     spec.onMove?.(g, from, to);
   }
 
-  // Cells sorted so those farthest "downhill" come first: a grain then always
-  // moves into space that has already been settled this tick.
-  function orderFor(angle) {
-    const bucket = Math.round((angle / 360) * ORDER_BUCKETS) % ORDER_BUCKETS;
-    let order = orders.get(bucket);
-    if (order) return order;
-    const a = (bucket / ORDER_BUCKETS) * Math.PI * 2;
-    const ux = Math.cos(a);
-    const uy = Math.sin(a);
-    const keys = new Float64Array(cols * rows);
-    order = new Int32Array(cols * rows);
-    for (let c = 0; c < order.length; c++) {
-      order[c] = c;
-      keys[c] = (c % cols) * ux + Math.floor(c / cols) * uy + Math.random() * 0.01;
+  // Try to move the grain in cell c one step "downhill".
+  // k0/between pick between the two directions either side of gravity.
+  function stepGrain(c, k0, between) {
+    const g = grid[c];
+    if (g < 0 || moved[g] === stamp) return;
+    const x = c % cols;
+    const y = (c - x) / cols;
+    // Fall in one of the two directions either side of gravity, in proportion
+    const k = (k0 + (Math.random() < between ? 1 : 0)) & 7;
+    let to = cellFree(x + DX[k], y + DY[k]);
+    if (to < 0) {
+      // Blocked: slide diagonally, picking a side at random
+      const s = Math.random() < 0.5 ? 1 : 7;
+      to = cellFree(x + DX[(k + s) & 7], y + DY[(k + s) & 7]);
+      if (to < 0) to = cellFree(x + DX[(k + 8 - s) & 7], y + DY[(k + 8 - s) & 7]);
     }
-    order.sort((p, q) => keys[q] - keys[p]);
-    orders.set(bucket, order);
-    return order;
+    if (to >= 0) moveGrain(c, to);
   }
 
-  // angle: direction of gravity in degrees, clockwise from "right"
+  // A shuffled order for visiting cells along a row or column, so no side is
+  // favoured. Each line starts at a random point in it.
+  let lineOrder = new Int32Array(0);
+  function shuffleLine(n) {
+    if (lineOrder.length !== n) lineOrder = Int32Array.from({ length: n }, (_, i) => i);
+    for (let i = n - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const t = lineOrder[i];
+      lineOrder[i] = lineOrder[j];
+      lineOrder[j] = t;
+    }
+  }
+
+  // One tick: sweep rows (or columns, when gravity is mostly sideways) starting
+  // from the "downhill" side, so grains move into space already settled this
+  // tick. angle: direction of gravity in degrees, clockwise from "right".
   function tick(angle) {
     stamp++;
     const octant = angle / 45;
     const k0 = Math.floor(octant);
-    const between = octant - k0; // how far gravity sits towards the next direction
-    const order = orderFor(angle);
-    for (let o = 0; o < order.length; o++) {
-      const c = order[o];
-      const g = grid[c];
-      if (g < 0 || moved[g] === stamp) continue;
-      const x = c % cols;
-      const y = (c - x) / cols;
-      // Fall in one of the two directions either side of gravity, in proportion
-      const k = (k0 + (Math.random() < between ? 1 : 0)) & 7;
-      let to = cellFree(x + DX[k], y + DY[k]);
-      if (to < 0) {
-        // Blocked: slide diagonally, picking a side at random
-        const s = Math.random() < 0.5 ? 1 : 7;
-        to = cellFree(x + DX[(k + s) & 7], y + DY[(k + s) & 7]);
-        if (to < 0) to = cellFree(x + DX[(k + 8 - s) & 7], y + DY[(k + 8 - s) & 7]);
+    const between = octant - k0;
+    const rad = (angle * Math.PI) / 180;
+    const gx = Math.cos(rad);
+    const gy = Math.sin(rad);
+    if (Math.abs(gy) >= Math.abs(gx)) {
+      shuffleLine(cols);
+      for (let i = 0; i < rows; i++) {
+        const row = (gy > 0 ? rows - 1 - i : i) * cols;
+        const offset = Math.floor(Math.random() * cols);
+        for (let j = 0; j < cols; j++) stepGrain(row + lineOrder[(j + offset) % cols], k0, between);
       }
-      if (to >= 0) moveGrain(c, to);
+    } else {
+      shuffleLine(rows);
+      for (let i = 0; i < cols; i++) {
+        const x = gx > 0 ? cols - 1 - i : i;
+        const offset = Math.floor(Math.random() * rows);
+        for (let j = 0; j < rows; j++) stepGrain(lineOrder[(j + offset) % rows] * cols + x, k0, between);
+      }
     }
   }
 
@@ -225,31 +235,19 @@ export function createSand(canvas, motion, spec) {
   // ---- Drawing -----------------------------------------------------------
 
   function draw() {
+    const pixels = renderer.pixels;
     for (let c = 0; c < grid.length; c++) {
       const g = grid[c];
       pixels[c] = g >= 0 ? spec.colour(g) : wall[c] === 2 ? outlinePacked : bgPacked;
     }
-    ctx.putImageData(image, 0, 0);
+    renderer.present();
   }
 
   return {
     resize(w, h, ratio, { cornerRadius = 0 } = {}) {
-      // One canvas pixel per cell, scaled up by CSS and centred on
-      // device-pixel boundaries. Any leftover (under one cell) is background.
       cols = Math.floor(w / grain);
       rows = Math.floor(h / grain);
-      canvas.width = cols;
-      canvas.height = rows;
-      const snap = (v) => Math.round(v * ratio) / ratio;
-      Object.assign(canvas.style, {
-        width: `${cols * grain}px`,
-        height: `${rows * grain}px`,
-        left: `${snap((w - cols * grain) / 2)}px`,
-        top: `${snap((h - rows * grain) / 2)}px`,
-      });
-      image = ctx.createImageData(cols, rows);
-      pixels = new Uint32Array(image.data.buffer);
-      orders = new Map();
+      renderer.resize(cols, rows, grain, ratio, w, h);
       wall = spec.buildWalls({ cols, rows, grain, cornerRadius });
       grid = new Int32Array(cols * rows).fill(-1);
       finger = new Uint8Array(cols * rows);

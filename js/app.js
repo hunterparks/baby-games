@@ -21,23 +21,19 @@ const pages = effects.map((effect) => {
   dots.append(dot);
 
   const instance = effect.create(canvas, { motion });
-  return { effect, section, canvas, instance, dot, visible: false };
+  return { effect, section, canvas, instance, dot };
 });
 
 pager.classList.toggle('single', pages.length < 2);
 dots.hidden = pages.length < 2;
 
-// Only animate pages that are on screen (both neighbours animate mid-swipe).
-const io = new IntersectionObserver(
-  (entries) => {
-    for (const entry of entries) {
-      const page = pages.find((p) => p.section === entry.target);
-      page.visible = entry.isIntersecting;
-    }
-  },
-  { root: pager, threshold: 0 },
-);
-pages.forEach((p) => io.observe(p.section));
+// Only animate pages that are actually on screen (both neighbours mid-swipe).
+// Worked out from the scroll position: IntersectionObserver also counts a page
+// whose edge merely touches the screen, which would run it off screen.
+function isOnScreen(index) {
+  const w = pager.clientWidth || 1;
+  return Math.abs(pager.scrollLeft - index * w) < w - 0.5;
+}
 
 let currentIndex = 0;
 function updateCurrent() {
@@ -81,12 +77,30 @@ window.addEventListener('orientationchange', () => setTimeout(resize, 300));
 // ---- Loop ----------------------------------------------------------------
 
 let last = performance.now();
+const stats = { frames: 0, work: 0, since: last, text: '' };
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 1 / 20);
   last = now;
-  for (const p of pages) if (p.visible) p.instance.frame(dt);
-  if (debug) debugEl.textContent = `${debugInfo()}\nfps ${Math.round(1 / Math.max(dt, 1e-3))}`;
+  const start = performance.now();
+  pages.forEach((p, i) => {
+    if (isOnScreen(i)) p.instance.frame(dt);
+  });
+  if (debug) showStats(now, performance.now() - start);
   requestAnimationFrame(frame);
+}
+
+// ?debug: frame rate and JavaScript time per frame, averaged over half a second
+function showStats(now, work) {
+  stats.frames++;
+  stats.work += work;
+  if (now - stats.since >= 500) {
+    const fps = (stats.frames * 1000) / (now - stats.since);
+    stats.text = `fps ${fps.toFixed(0)}  js ${(stats.work / stats.frames).toFixed(1)}ms`;
+    stats.frames = 0;
+    stats.work = 0;
+    stats.since = now;
+  }
+  debugEl.textContent = `${debugInfo()}\n${stats.text}`;
 }
 requestAnimationFrame((t) => {
   last = t;

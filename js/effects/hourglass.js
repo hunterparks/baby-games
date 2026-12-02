@@ -59,7 +59,8 @@ function create(canvas, { motion }) {
       const wall = new Uint8Array(cols * rows).fill(1);
       const axis = Math.floor((cols - NECK) / 2) + NECK / 2;
       const neckHalf = NECK / 2;
-      const maxHalf = cols / 2 - 1;
+      // Widest the bulbs get, leaving at least one wall column on each side
+      const maxHalf = Math.min(axis - 1.5, cols - 1.5 - axis);
       const halfHeight = rows / 2 - 1;
       const funnel = Math.min(halfHeight - SHOULDER, 1.6 * (maxHalf - neckHalf));
 
